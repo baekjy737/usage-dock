@@ -30,3 +30,7 @@ claude auth login
 ## 참고한 프로젝트
 
 막대 모양은 [Stats](https://github.com/exelban/stats), 설정 창 구성은 [RunCat Neo](https://github.com/runcat-dev/RunCatNeo)를 참고함.
+
+## 라이선스
+
+[MIT](LICENSE). Claude 이름과 로고는 Anthropic의 것이며 이 라이선스에 포함되지 않음.

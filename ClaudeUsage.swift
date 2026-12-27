@@ -430,6 +430,7 @@ struct SettingsView: View {
         TabView(selection: $tab.animation()) { // 탭마다 다른 높이로 창이 부드럽게 바뀐다.
             GeneralSettingsView().tabItem { Label("일반", systemImage: "gear") }.tag(0)
             AccountSettingsView().tabItem { Label("계정", systemImage: "person.crop.circle") }.tag(1)
+            InfoSettingsView().tabItem { Label("정보", systemImage: "info.circle") }.tag(2)
         }
         .frame(width: 440)
         .fixedSize()
@@ -469,9 +470,6 @@ struct GeneralSettingsView: View {
                 Text("Haiku로 메시지 보냄. 약 600토큰 씀")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("정보") {
-                LabeledContent("버전", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–")
-            }
         }
         .formStyle(.grouped)
         .onAppear { status = SMAppService.mainApp.status }
@@ -489,6 +487,18 @@ struct GeneralSettingsView: View {
             self.error = "변경 못 함: \(error.localizedDescription)"
         }
         status = SMAppService.mainApp.status
+    }
+}
+
+struct InfoSettingsView: View {
+    var body: some View {
+        Form {
+            LabeledContent("버전", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–")
+            LabeledContent("라이선스") {
+                Link("MIT", destination: URL(string: "https://github.com/baekjy737/claude-usage-dock/blob/main/LICENSE")!)
+            }
+        }
+        .formStyle(.grouped)
     }
 }
 
