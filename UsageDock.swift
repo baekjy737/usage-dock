@@ -504,26 +504,33 @@ struct IconButton<Icon: View>: View {
     }
 }
 
-let claudeLogo: NSImage = {
-    let image = Bundle.main.image(forResource: "ClaudeLogo")
-        ?? NSImage(systemSymbolName: "bubble.left", accessibilityDescription: nil)!
-    image.isTemplate = true
-    return image
-}()
-
-func openClaudeApp() {
-    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: claudeBundleID) else {
-        NSSound.beep()
-        return
-    }
-    NSWorkspace.shared.openApplication(at: url, configuration: .init())
-}
-
 /// 앱에 든 .command 스크립트를 터미널에서 연다.
 func openInTerminal(_ script: String) {
     guard let url = Bundle.main.url(forResource: script, withExtension: "command"), NSWorkspace.shared.open(url) else {
         NSSound.beep()
         return
+    }
+}
+
+/// 마지막 갱신 시각과 그 서비스만 새로고침하는 버튼.
+struct RefreshRow: View {
+    let name: String
+    let updatedAt: Date?
+    let loading: Bool
+    let refresh: () async -> Void
+
+    var body: some View {
+        HStack {
+            Text("마지막 갱신 \(updatedAt?.formatted(korean) ?? "–")").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button { Task { await refresh() } } label: {
+                Image(systemName: "arrow.clockwise").font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 18)
+            }
+            .controlSize(.small)
+            .disabled(loading)
+            .help(loading ? "\(name) 갱신 중" : "\(name) 새로고침")
+            .accessibilityLabel(loading ? "\(name) 갱신 중" : "\(name) 새로고침")
+        }
     }
 }
 
@@ -546,8 +553,7 @@ struct Panel: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let notice = model.notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
-                Text("마지막 갱신 \(model.updatedAt?.formatted(korean) ?? "–")")
-                    .font(.caption).foregroundStyle(.secondary)
+                RefreshRow(name: "Claude", updatedAt: model.updatedAt, loading: model.loading) { await model.refresh(mayUseTokens: true) }
             }
             if showsGemini {
                 if showsClaude { Divider() }
@@ -561,28 +567,11 @@ struct Panel: View {
                     Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Text("마지막 갱신 \(gemini.updatedAt?.formatted(korean) ?? "–")")
-                    .font(.caption).foregroundStyle(.secondary)
+                RefreshRow(name: "Gemini", updatedAt: gemini.updatedAt, loading: gemini.loading) { await gemini.refresh() }
             }
             Divider()
             HStack {
-                if showsClaude {
-                    IconButton("Claude 앱 열기") { dismiss(); openClaudeApp() } icon: {
-                        // 원본 그림에 여백이 있어 다른 아이콘과 크기가 맞도록 키운다.
-                        Image(nsImage: claudeLogo).resizable().frame(width: 24, height: 24)
-                    }
-                    IconButton("터미널에서 Claude Code 열기") { dismiss(); openInTerminal("claude-code") } icon: {
-                        Image(systemName: "terminal")
-                    }
-                }
                 Spacer()
-                IconButton(model.loading || gemini.loading ? "갱신 중" : "새로고침") {
-                    Task { await model.refresh(mayUseTokens: true) }
-                    Task { await gemini.refresh() }
-                } icon: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .disabled(model.loading || gemini.loading)
                 IconButton("설정") {
                     dismiss()
                     NSApp.setActivationPolicy(.regular) // 설정 창이 열려 있는 동안만 Dock에 나타난다.

@@ -7,22 +7,43 @@ Claude와 Gemini(Antigravity)의 5시간 한도와 주간 한도 사용률을 �
 - 위 막대는 5시간, 아래 막대는 주간 한도. Claude는 주황색, Gemini는 파란색이며 70%를 넘으면 노란색, 90%를 넘으면 빨간색
 - 시계 바늘은 5시간 구간 동안 한 바퀴 돌고, 테두리는 지난 시간만큼 연해짐
 - 메뉴 막대에 Claude, Gemini, 둘 다 중 무엇을 띄울지 설정에서 고름
-- 누르면 초기화 시각과 마지막 갱신 시각, Claude 앱과 Claude Code 바로가기가 나옴
+- 누르면 초기화 시각과 마지막 갱신 시각이 나옴
 
 ## 설치
 
-필요한 것: macOS 14 이상, Xcode 또는 Command Line Tools, 그리고 보려는 서비스의 CLI
+macOS 14 이상. 세 가지 중 하나를 고르면 됨.
 
-- Claude: 터미널용 [Claude Code](https://code.claude.com/docs)(`~/.local/bin/claude`)
-- Gemini: [Antigravity CLI](https://antigravity.google/docs/cli)(`agy`)
+### 1. 앱 내려받기 (M 시리즈 맥)
+
+[최신 릴리즈](https://github.com/baekjy737/usage-dock/releases/latest)에서 `Usage-Dock.zip`을 받아 압축을 풀고 `Usage Dock.app`을 응용 프로그램 폴더로 옮김.
+
+### 2. Homebrew (M 시리즈 맥)
 
 ```bash
-claude auth login   # Claude를 볼 때
-agy login           # Gemini를 볼 때
+brew tap baekjy737/usage-dock https://github.com/baekjy737/usage-dock
+brew install --cask baekjy737/usage-dock/usage-dock
+```
+
+### 3. 직접 빌드
+
+Xcode 또는 Command Line Tools가 필요함. 응용 프로그램 폴더에 설치하고 바로 실행함.
+
+```bash
+git clone https://github.com/baekjy737/usage-dock.git
+cd usage-dock
 ./build.sh
 ```
 
-`build.sh`는 앱을 빌드해 `/Applications/Usage Dock.app`에 설치하고 실행함. 처음 켜면 시작 가이드에서 표시할 서비스와 자동 시작 여부를 고름. 창 안의 Claude 로고는 설치된 Claude 앱에서 가져오며 저장소에는 없음.
+### 처음 열 때 막히면
+
+1번과 2번은 Apple 개발자 서명이 없는 앱이라 처음 열 때 막힘. 한 번 열어 본 뒤 시스템 설정 → 개인정보 보호 및 보안에서 **그래도 열기**를 누르면 됨. 직접 빌드하면 막히지 않음.
+
+### 사용량을 읽으려면
+
+보려는 서비스의 CLI가 필요함. 처음 켜면 뜨는 시작 가이드에서 로그인할 수 있음.
+
+- Claude: [Claude Code](https://code.claude.com/docs)(`~/.local/bin/claude`)
+- Gemini: [Antigravity CLI](https://antigravity.google/docs/cli)(`agy`)
 
 ## 동작 방식
 
@@ -40,4 +61,4 @@ agy login           # Gemini를 볼 때
 
 ## 라이선스
 
-[MIT](LICENSE). Claude 이름과 로고는 Anthropic, Gemini와 Antigravity 이름은 Google의 것이며 이 라이선스에 포함되지 않음.
+[MIT](LICENSE). Claude 이름은 Anthropic, Gemini와 Antigravity 이름은 Google의 것이며 이 라이선스에 포함되지 않음.
