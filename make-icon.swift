@@ -1,64 +1,66 @@
-// 설치된 Claude 앱 아이콘에 계기판을 얹어 AppIcon.icns를 만든다: swift make-icon.swift
+// 앱 아이콘 AppIcon.icns를 그린다: swift make-icon.swift
 import AppKit
+import SwiftUI
 
 func canvas(_ px: Int, _ draw: () -> Void) -> NSBitmapImageRep {
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8, samplesPerPixel: 4,
                                hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-    NSGraphicsContext.current?.imageInterpolation = .high
     draw()
     NSGraphicsContext.restoreGraphicsState()
     return rep
 }
 
-let full = NSRect(x: 0, y: 0, width: 1024, height: 1024)
-let claude = canvas(1024) { NSWorkspace.shared.icon(forFile: "/Applications/Claude.app").draw(in: full) }
+let orange = NSColor(srgbRed: 0xD9 / 255, green: 0x77 / 255, blue: 0x57 / 255, alpha: 1)
+let ink = NSColor(srgbRed: 0xFA / 255, green: 0xF9 / 255, blue: 0xF5 / 255, alpha: 1)
+let elapsed = 0.68 // 바늘이 지나온 만큼 테두리를 채운다.
 
-// 1024 캔버스에서 아이콘 몸통은 100...924(824px). 계기판은 그 3/5 크기로 오른쪽 아래에 둔다.
-let size = 824.0 * 3 / 5
-let margin = 36.0
-let gauge = NSRect(x: 924 - margin - size, y: 100 + margin, width: size, height: size)
+/// 1024 기준 좌표로 그린다. 아이콘 몸통은 100...924.
+func drawIcon() {
+    let ctx = NSGraphicsContext.current!.cgContext
+    let body = RoundedRectangle(cornerRadius: 185, style: .continuous).path(in: CGRect(x: 100, y: 100, width: 824, height: 824))
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -10), blur: 24, color: NSColor.black.withAlphaComponent(0.3).cgColor)
+    ctx.addPath(body.cgPath)
+    ctx.setFillColor(orange.cgColor)
+    ctx.fillPath()
+    ctx.restoreGState()
 
-let icon = canvas(1024) {
-    claude.draw(in: full)
-    // 계기판 둘레의 흰 무늬를 배경색으로 비운다. 배경은 세로 그라데이션이라 줄마다 무늬 없는 곳의 색을 쓴다.
-    NSGraphicsContext.saveGraphicsState()
-    NSBezierPath(ovalIn: gauge.insetBy(dx: -26, dy: -26)).addClip()
-    for y in 205..<800 { // 흰 무늬가 있는 높이만
-        claude.colorAt(x: 170, y: 1023 - y)?.setFill()
-        NSRect(x: 170, y: y, width: 724, height: 1).fill()
+    let center = NSPoint(x: 512, y: 512)
+    for (portion, alpha) in [(1.0, 0.35), (elapsed, 1.0)] {
+        let ring = NSBezierPath()
+        ring.appendArc(withCenter: center, radius: 250, startAngle: 90, endAngle: 90 - 360 * portion, clockwise: true)
+        ring.lineWidth = 56
+        ring.lineCapStyle = portion == 1 ? .butt : .round
+        ink.withAlphaComponent(alpha).setStroke()
+        ring.stroke()
     }
-    NSGraphicsContext.restoreGraphicsState()
 
-    let style = NSImage.SymbolConfiguration(pointSize: 400, weight: .semibold)
-        .applying(.init(paletteColors: [NSColor(white: 0.98, alpha: 1)]))
-    NSImage(systemSymbolName: "gauge.with.needle", accessibilityDescription: nil)!.withSymbolConfiguration(style)!.draw(in: gauge)
+    ctx.translateBy(x: center.x, y: center.y)
+    ctx.rotate(by: -2 * .pi * elapsed)
+    ink.setFill()
+    let hand = NSBezierPath()
+    hand.move(to: NSPoint(x: -52, y: 0))
+    hand.line(to: NSPoint(x: -15, y: 172))
+    hand.appendArc(withCenter: NSPoint(x: 0, y: 172), radius: 15, startAngle: 180, endAngle: 0, clockwise: true)
+    hand.line(to: NSPoint(x: 52, y: 0))
+    hand.close()
+    hand.fill()
+    NSBezierPath(ovalIn: NSRect(x: -52, y: -52, width: 104, height: 104)).fill()
 }
 
-// 색을 반전한다: 주황 바탕은 흰색으로, 흰 무늬와 계기판은 원래 바탕의 주황으로.
-let px = icon.bitmapData!, base = claude.bitmapData!
-for y in 0..<1024 {
-    let b = min(max(y, 224), 818) * claude.bytesPerRow + 170 * 4 // 무늬 없는 곳의 바탕색
-    let orange = (0..<3).map { Double(base[b + $0]) }
-    for x in 0..<1024 {
-        let p = y * icon.bytesPerRow + x * 4
-        let alpha = Double(px[p + 3])
-        guard alpha > 0, Double(px[p]) > alpha / 2 else { continue } // 그림자는 그대로 둔다.
-        var ink = 0.0
-        if (130..<894).contains(x), (130..<894).contains(y) {
-            let whiteness = (Double(px[p + 2]) - orange[2]) / (250 - orange[2])
-            ink = min(max((whiteness - 0.25) / 0.75, 0), 1) // 테두리의 옅은 광택은 무늬로 보지 않는다.
-        }
-        for c in 0..<3 { px[p + c] = UInt8((250 + (orange[c] - 250) * ink) * alpha / 255) }
-    }
-}
+let icon = NSImage(size: NSSize(width: 1024, height: 1024))
+icon.addRepresentation(canvas(1024, drawIcon))
 
 let set = FileManager.default.temporaryDirectory.appendingPathComponent("AppIcon-\(UUID()).iconset")
 try FileManager.default.createDirectory(at: set, withIntermediateDirectories: true)
 for pt in [16, 32, 128, 256, 512] {
     for scale in [1, 2] {
-        let image = canvas(pt * scale) { icon.draw(in: NSRect(x: 0, y: 0, width: pt * scale, height: pt * scale)) }
+        let image = canvas(pt * scale) {
+            NSGraphicsContext.current!.imageInterpolation = .high
+            icon.draw(in: NSRect(x: 0, y: 0, width: pt * scale, height: pt * scale))
+        }
         let name = "icon_\(pt)x\(pt)\(scale == 2 ? "@2x" : "").png"
         try image.representation(using: .png, properties: [:])!.write(to: set.appendingPathComponent(name))
     }

@@ -248,10 +248,15 @@ func elapsedFraction(_ window: Window?, now: Date) -> Double {
 
 /// 시계 모양: 구간이 시작되면 12시에서 출발해 5시간 동안 한 바퀴 돈다.
 func drawClock(center: NSPoint, fraction: Double, ink: NSColor) {
-    ink.set()
-    let ring = NSBezierPath(ovalIn: NSRect(x: center.x - 6.3, y: center.y - 6.3, width: 12.6, height: 12.6))
-    ring.lineWidth = 1.4
-    ring.stroke()
+    // 테두리는 지난 시간을 연하게, 남은 시간을 진하게 그린다.
+    for (from, to, alpha) in [(0, fraction, 0.3), (fraction, 1, 1.0)] where to > from {
+        let arc = NSBezierPath()
+        arc.appendArc(withCenter: center, radius: 6.3, startAngle: 90 - 360 * from, endAngle: 90 - 360 * to, clockwise: true)
+        arc.lineWidth = 1.6
+        ink.withAlphaComponent(alpha).setStroke()
+        arc.stroke()
+    }
+    ink.setFill()
 
     let hand = NSBezierPath()
     hand.move(to: NSPoint(x: -1.4, y: 0))
@@ -453,7 +458,7 @@ struct GeneralSettingsView: View {
     var body: some View {
         Form {
             Section("실행") {
-                Toggle("로그인 시 Claude Usage 자동 실행", isOn: Binding(
+                Toggle("로그인 시 Usage Dock 자동 실행", isOn: Binding(
                     get: { status == .enabled || status == .requiresApproval }, set: setLaunchAtLogin))
                 if status == .requiresApproval {
                     LabeledContent("시스템 설정에서 허용 필요함") {
@@ -467,7 +472,7 @@ struct GeneralSettingsView: View {
             } header: {
                 Text("5시간 한도")
             } footer: {
-                Text("Haiku로 메시지 보냄. 약 600토큰 씀")
+                Text("Haiku를 사용하여 메시지 전송, 약 600토큰 소모")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -495,7 +500,13 @@ struct InfoSettingsView: View {
         Form {
             LabeledContent("버전", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–")
             LabeledContent("라이선스") {
-                Link("MIT", destination: URL(string: "https://github.com/baekjy737/claude-usage-dock/blob/main/LICENSE")!)
+                Link(destination: URL(string: "https://github.com/baekjy737/usage-dock/blob/main/LICENSE")!) {
+                    HStack(spacing: 4) {
+                        Text("MIT")
+                        Image(systemName: "arrow.up.right.square").accessibilityHidden(true)
+                    }
+                }
+                .help("GitHub에서 열기")
             }
         }
         .formStyle(.grouped)
@@ -566,11 +577,11 @@ struct AccountSettingsView: View {
 @main
 enum Main {
     static func main() {
-        if CommandLine.arguments.contains("--self-check") { selfCheck() } else { ClaudeUsageApp.main() }
+        if CommandLine.arguments.contains("--self-check") { selfCheck() } else { UsageDockApp.main() }
     }
 }
 
-struct ClaudeUsageApp: App {
+struct UsageDockApp: App {
     @StateObject private var model = Model()
 
     var body: some Scene {

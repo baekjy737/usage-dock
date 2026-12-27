@@ -1,11 +1,11 @@
-# Claude Usage
+# Usage Dock
 
 Claude 플랜의 5시간 한도와 주간 한도 사용률을 보여주는 맥 메뉴 막대 앱. 개인이 만든 비공식 앱이며 Anthropic과 관련 없음.
 
 ![메뉴 막대 표시: 정상, 경고, 값 없음](docs/menubar.png)
 
 - 위 막대는 5시간, 아래 막대는 주간 한도. 70%를 넘으면 노란색, 90%를 넘으면 빨간색
-- 시계 바늘은 5시간 구간 동안 한 바퀴 돎
+- 시계 바늘은 5시간 구간 동안 한 바퀴 돌고, 테두리는 지난 시간만큼 연해짐
 - 누르면 초기화 시각과 마지막 갱신 시각, Claude 앱과 Claude Code 바로가기가 나옴
 
 ## 설치
@@ -17,7 +17,7 @@ claude auth login
 ./build.sh
 ```
 
-`build.sh`는 앱을 빌드해 `/Applications/Claude Usage.app`에 설치하고 실행함. 앱 아이콘과 로고는 설치된 Claude 앱에서 만들며 저장소에는 없음.
+`build.sh`는 앱을 빌드해 `/Applications/Usage Dock.app`에 설치하고 실행함. 창 안의 Claude 로고는 설치된 Claude 앱에서 가져오며 저장소에는 없음.
 
 ## 동작 방식
 
