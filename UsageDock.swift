@@ -1,9 +1,11 @@
 import ServiceManagement
 import SwiftUI
 
-/// Claude 앱이나 터미널의 Claude Code가 켜져 있으면 1분, 아니면 30분마다 갱신한다.
-func refreshInterval(claudeInUse: Bool) -> Duration { claudeInUse ? .seconds(60) : .seconds(30 * 60) }
+/// Claude(Gemini는 Antigravity)를 쓰는 중이면 1분, 아니면 30분마다 갱신한다.
+func refreshInterval(inUse: Bool) -> Duration { inUse ? .seconds(60) : .seconds(30 * 60) }
 let claudeBundleID = "com.anthropic.claudefordesktop"
+let claudePath = NSHomeDirectory() + "/.local/bin/claude"
+var isClaudeInstalled: Bool { FileManager.default.isExecutableFile(atPath: claudePath) }
 let callTimeout: TimeInterval = 60
 
 struct Window: Equatable {
@@ -20,7 +22,7 @@ struct UsageError: LocalizedError, Equatable {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
 
-    static let throttled = UsageError("요청 제한됨. 5분 뒤 재시도함")
+    static let throttled = UsageError("요청 제한됨. 5분 뒤 재시도")
 }
 
 /// 너무 자주 물어 서버가 막으면(429) usage_report는 오지만 limits가 비어 있다. 로그아웃이면 usage_report 자체가 없다.
@@ -116,9 +118,16 @@ func fillReset(_ usage: Usage, startedUntil: Date?, now: Date) -> Usage {
 }
 
 let keepWindowKey = "keepWindowRunning"
+let keepGeminiWindowKey = "keepGeminiWindowRunning"
+let showClaudeKey = "showClaude"
+let showGeminiKey = "showGemini"
+let guideDoneKey = "guideDone" // 시작 가이드에서 고르기 전에는 아무것도 부르지 않는다.
 
-func isClaudeInUse() -> Bool {
-    if !NSRunningApplication.runningApplications(withBundleIdentifier: claudeBundleID).isEmpty { return true }
+func setting(_ key: String, default value: Bool) -> Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? value }
+
+/// 데스크톱 앱이 켜져 있거나 터미널에서 CLI를 쓰는 중인지.
+func isInUse(app bundleID: String, command: String) -> Bool {
+    if !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty { return true }
     let ps = Process()
     ps.executableURL = URL(fileURLWithPath: "/bin/ps")
     ps.arguments = ["-xo", "tty=,args="]
@@ -127,14 +136,14 @@ func isClaudeInUse() -> Bool {
     guard (try? ps.run()) != nil else { return false }
     let data = stdout.fileHandleForReading.readDataToEndOfFile()
     ps.waitUntilExit()
-    return hasClaudeInTerminal(String(decoding: data, as: UTF8.self))
+    return isInTerminal(command, psOutput: String(decoding: data, as: UTF8.self))
 }
 
-/// 터미널에 붙은 claude만 센다. 이 앱이 부르는 claude는 터미널이 없어(??) 빠진다.
-func hasClaudeInTerminal(_ psOutput: String) -> Bool {
+/// 터미널에 붙은 것만 센다. 이 앱이 부르는 명령은 터미널이 없어(??) 빠진다.
+func isInTerminal(_ command: String, psOutput: String) -> Bool {
     psOutput.split(separator: "\n").contains { line in
         let fields = line.split(separator: " ")
-        return fields.count >= 2 && fields[0] != "??" && fields[1].split(separator: "/").last == "claude"
+        return fields.count >= 2 && fields[0] != "??" && fields[1].split(separator: "/").last == command[...]
     }
 }
 
@@ -143,9 +152,13 @@ func runPrompt(_ arguments: [String]) throws -> String {
 }
 
 func runClaude(_ arguments: [String]) throws -> String {
+    try run(claudePath, arguments)
+}
+
+func run(_ path: String, _ arguments: [String]) throws -> String {
     let home = NSHomeDirectory()
     let process = Process()
-    process.executableURL = URL(fileURLWithPath: home + "/.local/bin/claude")
+    process.executableURL = URL(fileURLWithPath: path)
     process.arguments = arguments
     // 앱을 띄운 쪽의 CLAUDE_*/ANTHROPIC_* 변수가 섞이지 않게 필요한 것만 넘긴다.
     process.environment = ["HOME": home, "USER": NSUserName(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
@@ -155,7 +168,7 @@ func runClaude(_ arguments: [String]) throws -> String {
     process.standardOutput = stdout
     process.standardError = FileHandle.nullDevice
     do { try process.run() } catch {
-        throw UsageError("Claude Code 실행 못 함 (~/.local/bin/claude)")
+        throw UsageError("실행 못 함: \(path)")
     }
     let kill = DispatchWorkItem { process.terminate() }
     DispatchQueue.global().asyncAfter(deadline: .now() + callTimeout, execute: kill)
@@ -179,28 +192,31 @@ final class Model: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: "startedUntil") }
     }
     private var lastStartTry: Date?
-    private var keepsWindow: Bool { UserDefaults.standard.object(forKey: keepWindowKey) as? Bool ?? true }
+    private var keepsWindow: Bool { setting(keepWindowKey, default: true) }
+    private var isShown: Bool { setting(guideDoneKey, default: false) && setting(showClaudeKey, default: true) }
 
     init() {
         Task {
             var last: ContinuousClock.Instant?
             while true {
-                let claudeInUse = await Task.detached { isClaudeInUse() }.value
-                let now = ContinuousClock.now
-                // 구간이 끝났으면 30분을 기다리지 않고 확인해 새 구간을 시작한다.
-                let windowEnded = keepsWindow && (usage?.fiveHour?.resetsAt).map { $0 <= Date() } ?? false
-                if Date() >= pausedUntil, last.map({ now - $0 >= refreshInterval(claudeInUse: claudeInUse || windowEnded) }) ?? true {
-                    last = now
-                    await refresh(mayUseTokens: !claudeInUse && !windowEnded) // 1분 간격일 때는 토큰을 쓰지 않는다.
+                if isShown {
+                    let claudeInUse = await Task.detached { isInUse(app: claudeBundleID, command: "claude") }.value
+                    let now = ContinuousClock.now
+                    // 구간이 끝났으면 30분을 기다리지 않고 확인해 새 구간을 시작한다.
+                    let windowEnded = keepsWindow && (usage?.fiveHour?.resetsAt).map { $0 <= Date() } ?? false
+                    if Date() >= pausedUntil, last.map({ now - $0 >= refreshInterval(inUse: claudeInUse || windowEnded) }) ?? true {
+                        last = now
+                        await refresh(mayUseTokens: !claudeInUse && !windowEnded) // 1분 간격일 때는 토큰을 쓰지 않는다.
+                    }
                 }
                 if Date().timeIntervalSince(self.now) >= 60 { self.now = Date() }
-                try? await Task.sleep(for: .seconds(10)) // Claude를 켜면 곧 1분 간격으로 바뀌도록 자주 확인한다.
+                try? await Task.sleep(for: .seconds(5)) // Claude를 켜면 곧 1분 간격으로 바뀌도록 자주 확인한다.
             }
         }
     }
 
     func refresh(mayUseTokens: Bool) async {
-        guard !loading else { return }
+        guard isShown, !loading else { return }
         loading = true
         defer { loading = false }
         do {
@@ -227,17 +243,141 @@ final class Model: ObservableObject {
         }
     }
 
-    var title: String {
-        func text(_ w: Window?) -> String { w.map { "\($0.percent)%" } ?? "–" }
-        return (error == nil ? "" : "⚠︎ ") + "5시간 \(text(usage?.fiveHour)) · 주간 \(text(usage?.sevenDay))"
+}
+
+func describe(_ name: String, _ usage: Usage?, warning: Bool) -> String {
+    func text(_ w: Window?) -> String { w.map { "\($0.percent)%" } ?? "–" }
+    return "\(name) \(warning ? "⚠︎ " : "")5시간 \(text(usage?.fiveHour)) · 주간 \(text(usage?.sevenDay))"
+}
+
+// MARK: - Gemini (Antigravity CLI)
+
+let antigravityBundleID = "com.google.antigravity"
+let agyPath = ["/opt/homebrew/bin/agy", "/usr/local/bin/agy", NSHomeDirectory() + "/.local/bin/agy"]
+    .first { FileManager.default.isExecutableFile(atPath: $0) }
+
+/// `agy usage --json`에서 Gemini 모델 한도를 꺼낸다. 남은 비율로 오므로 쓴 비율로 바꾼다.
+func parseGemini(_ output: String) -> Usage? {
+    guard let json = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
+          let command = json["command"] as? [String: Any],
+          let data = command["data"] as? [String: Any],
+          let groups = data["groups"] as? [[String: Any]] else { return nil }
+    let buckets = groups.flatMap { $0["buckets"] as? [[String: Any]] ?? [] }
+    func window(_ id: String) -> Window? {
+        guard let bucket = buckets.first(where: { $0["id"] as? String == id }),
+              let left = bucket["remaining_fraction"] as? Double, (0...1).contains(left) else { return nil }
+        // 하나도 안 썼으면 구간이 시작되지 않아 초기화 시각이 계속 밀린다. 그때는 비워 둔다.
+        let reset = left == 1 ? nil : (bucket["reset_time"] as? String).flatMap { try? Date($0, strategy: .iso8601) }
+        return Window(percent: Int(((1 - left) * 100).rounded()), resetsAt: reset)
     }
+    let usage = Usage(fiveHour: window("gemini-5h"), sevenDay: window("gemini-weekly"))
+    return usage.fiveHour == nil && usage.sevenDay == nil ? nil : usage
+}
+
+/// Gemini에 짧은 메시지(약 13,000토큰, 주간 한도의 약 1%)를 보내 새 5시간 구간을 시작하고, 남은 대화 기록을 지운다.
+func sendGeminiMessage(_ agyPath: String) throws {
+    let output = try run(agyPath, ["-p", "Reply with only: ok", "--model", "gemini-4-hydrogen-low", "--output-format", "json"])
+    let json = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
+    // ID 없이 clean을 부르면 다른 대화가 지워질 수 있어 UUID일 때만 부른다.
+    if let id = json?["conversation_id"] as? String, UUID(uuidString: id) != nil {
+        _ = try? run(agyPath, ["conversations", "clean", "--yes", id])
+    }
+    guard json?["status"] as? String == "SUCCESS" else { throw UsageError("새 5시간 시작 못 함") }
+}
+
+/// `agy login --status`의 "Signed in as 이메일 (방식)."에서 이메일을 꺼낸다. 로그아웃이면 nil.
+func parseGeminiAccount(_ output: String) -> String? {
+    guard let start = output.range(of: "Signed in as ") else { return nil }
+    return output[start.upperBound...].split(separator: " ").first.map(String.init)
+}
+
+@MainActor
+final class GeminiModel: ObservableObject {
+    @Published var usage: Usage?
+    @Published var updatedAt: Date?
+    @Published var error: String?
+    @Published var loading = false
+    private var pausedUntil = Date.distantPast
+    private var isShown: Bool { setting(guideDoneKey, default: false) && setting(showGeminiKey, default: agyPath != nil) }
+    private var keepsWindow: Bool { setting(keepGeminiWindowKey, default: false) } // 한도를 많이 써서 기본은 끔.
+    private var lastStartTry: Date?
+    private var startedUntil: Date? {
+        get { UserDefaults.standard.object(forKey: "geminiStartedUntil") as? Date }
+        set { UserDefaults.standard.set(newValue, forKey: "geminiStartedUntil") }
+    }
+
+    init() {
+        Task {
+            var last: ContinuousClock.Instant?
+            while true {
+                if isShown, Date() >= pausedUntil {
+                    let inUse = await Task.detached { isInUse(app: antigravityBundleID, command: "agy") }.value
+                    let now = ContinuousClock.now
+                    let windowEnded = keepsWindow && (usage?.fiveHour?.resetsAt).map { $0 <= Date() } ?? false
+                    if last.map({ now - $0 >= refreshInterval(inUse: inUse || windowEnded) }) ?? true {
+                        last = now
+                        await refresh()
+                    }
+                }
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    func refresh() async {
+        guard isShown, !loading else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            guard let agyPath else { throw UsageError("Antigravity CLI(agy) 설치 필요함") }
+            let output = try await Task.detached { try run(agyPath, ["usage", "--json"]) }.value
+            guard let latest = parseGemini(output) else { throw UsageError("값 못 받음. 로그인 확인 필요함 (설정 > 계정)") }
+            usage = latest
+            updatedAt = Date()
+            error = nil
+            if keepsWindow, shouldStartWindow(latest, now: Date(), startedUntil: startedUntil, lastTry: lastStartTry) {
+                lastStartTry = Date()
+                try await Task.detached { try sendGeminiMessage(agyPath) }.value
+                startedUntil = Date().addingTimeInterval(5 * 3600)
+                if let started = parseGemini(try await Task.detached { try run(agyPath, ["usage", "--json"]) }.value) { usage = started }
+            }
+        } catch {
+            self.error = error.localizedDescription
+            pausedUntil = Date().addingTimeInterval(30 * 60) // 실패를 1분마다 되풀이하지 않는다.
+        }
+    }
+}
+
+// MARK: - 메뉴 막대 그림
+
+enum MenuBarContent: String, CaseIterable {
+    case claude = "Claude", gemini = "Gemini", both = "둘 다"
+}
+
+/// 여러 그림을 옆으로 잇는다. 막대 색으로 구분한다.
+func joined(_ images: [NSImage]) -> NSImage {
+    let gap = 14.0
+    let width = images.reduce(-gap) { $0 + $1.size.width + gap }
+    let image = NSImage(size: NSSize(width: width, height: 18), flipped: false) { _ in
+        var x = 0.0
+        for part in images {
+            part.draw(in: NSRect(origin: NSPoint(x: x, y: 0), size: part.size))
+            x += part.size.width + gap
+        }
+        return true
+    }
+    image.accessibilityDescription = images.compactMap(\.accessibilityDescription).joined(separator: ", ")
+    return image
 }
 
 let warningYellow = NSColor(srgbRed: 0xFF / 255, green: 0xC1 / 255, blue: 0x07 / 255, alpha: 1) // Claude Code의 경고색
 
-/// 70%를 넘으면 노랑, 90%를 넘으면 빨강.
-func usageColor(_ percent: Int) -> NSColor {
-    percent > 90 ? .systemRed : percent > 70 ? warningYellow : .controlAccentColor
+let claudeColor = NSColor(srgbRed: 0xD9 / 255, green: 0x77 / 255, blue: 0x57 / 255, alpha: 1)
+let geminiColor = NSColor.systemBlue
+
+/// 평소에는 서비스 색, 70%를 넘으면 노랑, 90%를 넘으면 빨강.
+func usageColor(_ percent: Int, _ normal: NSColor) -> NSColor {
+    percent > 90 ? .systemRed : percent > 70 ? warningYellow : normal
 }
 
 /// 5시간 구간이 지난 비율(0...1). 초기화 시각을 모르면 0.
@@ -274,10 +414,10 @@ func drawClock(center: NSPoint, fraction: Double, ink: NSColor) {
 
 /// 메뉴 막대용 그림: 5시간 시계, 가로 막대 두 개(위 5시간, 아래 주간), 퍼센트.
 /// 막대는 Stats(github.com/exelban/stats)의 가로 막대(BarChartView)와 같은 모양이다.
-func barsImage(_ usage: Usage?, now: Date, warning: Bool, description: String) -> NSImage {
+func barsImage(_ usage: Usage?, color: NSColor, now: Date, warning: Bool, description: String) -> NSImage {
     let rows = [(11.0, usage?.fiveHour), (1.0, usage?.sevenDay)].map { y, window in
         (y: y, used: Double(min(max(window?.percent ?? 0, 0), 100)) / 100,
-         color: usageColor(window?.percent ?? 0), text: window.map { "\($0.percent)%" } ?? "–")
+         color: usageColor(window?.percent ?? 0, color), text: window.map { "\($0.percent)%" } ?? "–")
     }
     let font = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .semibold)
     let textWidth = rows.map { ($0.text as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
@@ -318,6 +458,7 @@ func barsImage(_ usage: Usage?, now: Date, warning: Bool, description: String) -
 struct WindowRow: View {
     let name: String
     let window: Window?
+    let color: NSColor
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -327,9 +468,15 @@ struct WindowRow: View {
                 Text(window.map { "\($0.percent)%" } ?? "–").monospacedDigit()
             }
             .font(.headline)
-            ProgressView(value: Double(min(max(window?.percent ?? 0, 0), 100)), total: 100)
-                .tint(Color(nsColor: usageColor(window?.percent ?? 0)))
-                .accessibilityLabel(name)
+            // 기본 ProgressView는 0%에도 끝이 조금 채워져 보여 직접 그린다.
+            GeometryReader { bar in
+                Rectangle().fill(Color(nsColor: usageColor(window?.percent ?? 0, color)))
+                    .frame(width: bar.size.width * Double(min(max(window?.percent ?? 0, 0), 100)) / 100)
+            }
+            .frame(height: 8)
+            .background(.quaternary)
+            .clipShape(Capsule())
+            .accessibilityHidden(true) // 같은 값을 위의 글자로 읽는다.
             if let resetsAt = window?.resetsAt {
                 Text("초기화 \(resetsAt.formatted(korean))").font(.caption).foregroundStyle(.secondary)
             }
@@ -358,7 +505,8 @@ struct IconButton<Icon: View>: View {
 }
 
 let claudeLogo: NSImage = {
-    let image = Bundle.main.image(forResource: "ClaudeLogo") ?? NSImage()
+    let image = Bundle.main.image(forResource: "ClaudeLogo")
+        ?? NSImage(systemSymbolName: "bubble.left", accessibilityDescription: nil)!
     image.isTemplate = true
     return image
 }()
@@ -381,34 +529,60 @@ func openInTerminal(_ script: String) {
 
 struct Panel: View {
     @ObservedObject var model: Model
+    @ObservedObject var gemini: GeminiModel
+    @AppStorage(showClaudeKey) private var showsClaude = true
+    @AppStorage(showGeminiKey) private var showsGemini = agyPath != nil
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            WindowRow(name: "5시간 한도", window: model.usage?.fiveHour)
-            WindowRow(name: "주간 한도", window: model.usage?.sevenDay)
-            if let error = model.error {
-                Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let notice = model.notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
-            Divider()
-            Text("마지막 갱신 \(model.updatedAt?.formatted(korean) ?? "–")")
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                IconButton("Claude 앱 열기") { dismiss(); openClaudeApp() } icon: {
-                    // 원본 그림에 여백이 있어 다른 아이콘과 크기가 맞도록 키운다.
-                    Image(nsImage: claudeLogo).resizable().frame(width: 24, height: 24)
+            if showsClaude {
+                Text("Claude").font(.title3.bold())
+                WindowRow(name: "5시간 한도", window: model.usage?.fiveHour, color: claudeColor)
+                WindowRow(name: "주간 한도", window: model.usage?.sevenDay, color: claudeColor)
+                if let error = model.error {
+                    Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                IconButton("터미널에서 Claude Code 열기") { dismiss(); openInTerminal("claude-code") } icon: {
-                    Image(systemName: "terminal")
+                if let notice = model.notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
+                Text("마지막 갱신 \(model.updatedAt?.formatted(korean) ?? "–")")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if showsGemini {
+                if showsClaude { Divider() }
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Gemini").font(.title3.bold())
+                    Text("Antigravity 한도").font(.caption).foregroundStyle(.secondary)
+                }
+                WindowRow(name: "5시간 한도", window: gemini.usage?.fiveHour, color: geminiColor)
+                WindowRow(name: "주간 한도", window: gemini.usage?.sevenDay, color: geminiColor)
+                if let error = gemini.error {
+                    Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Text("마지막 갱신 \(gemini.updatedAt?.formatted(korean) ?? "–")")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
+            HStack {
+                if showsClaude {
+                    IconButton("Claude 앱 열기") { dismiss(); openClaudeApp() } icon: {
+                        // 원본 그림에 여백이 있어 다른 아이콘과 크기가 맞도록 키운다.
+                        Image(nsImage: claudeLogo).resizable().frame(width: 24, height: 24)
+                    }
+                    IconButton("터미널에서 Claude Code 열기") { dismiss(); openInTerminal("claude-code") } icon: {
+                        Image(systemName: "terminal")
+                    }
                 }
                 Spacer()
-                IconButton(model.loading ? "갱신 중" : "새로고침") { Task { await model.refresh(mayUseTokens: true) } } icon: {
+                IconButton(model.loading || gemini.loading ? "갱신 중" : "새로고침") {
+                    Task { await model.refresh(mayUseTokens: true) }
+                    Task { await gemini.refresh() }
+                } icon: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .disabled(model.loading)
+                .disabled(model.loading || gemini.loading)
                 IconButton("설정") {
                     dismiss()
                     NSApp.setActivationPolicy(.regular) // 설정 창이 열려 있는 동안만 Dock에 나타난다.
@@ -429,12 +603,14 @@ struct Panel: View {
 
 /// 구성은 RunCat Neo의 설정 창(아이콘 탭 + 그룹형 목록)을 따른다.
 struct SettingsView: View {
+    let gemini: GeminiModel
     @State private var tab = 0
 
     var body: some View {
         TabView(selection: $tab.animation()) { // 탭마다 다른 높이로 창이 부드럽게 바뀐다.
             GeneralSettingsView().tabItem { Label("일반", systemImage: "gear") }.tag(0)
-            AccountSettingsView().tabItem { Label("계정", systemImage: "person.crop.circle") }.tag(1)
+            DisplaySettingsView().tabItem { Label("표시", systemImage: "menubar.rectangle") }.tag(3)
+            AccountSettingsView(gemini: gemini).tabItem { Label("계정", systemImage: "person.crop.circle") }.tag(1)
             InfoSettingsView().tabItem { Label("정보", systemImage: "info.circle") }.tag(2)
         }
         .frame(width: 440)
@@ -451,32 +627,81 @@ extension View {
 }
 
 struct GeneralSettingsView: View {
-    @State private var status = SMAppService.mainApp.status
-    @State private var error: String?
-    @AppStorage(keepWindowKey) private var keepsWindow = true
-
     var body: some View {
         Form {
-            Section("실행") {
-                Toggle("로그인 시 Usage Dock 자동 실행", isOn: Binding(
-                    get: { status == .enabled || status == .requiresApproval }, set: setLaunchAtLogin))
-                if status == .requiresApproval {
-                    LabeledContent("시스템 설정에서 허용 필요함") {
-                        Button("로그인 항목 열기") { SMAppService.openSystemSettingsLoginItems() }
-                    }
-                }
-                if let error { Text(error).font(.caption).foregroundStyle(.red) }
-            }
-            Section {
-                Toggle("초기화되면 새 5시간 바로 시작", isOn: $keepsWindow)
-            } header: {
-                Text("5시간 한도")
-            } footer: {
-                Text("Haiku를 사용하여 메시지 전송, 약 600토큰 소모")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            LaunchSection()
+            StartWindowSection()
         }
         .formStyle(.grouped)
+    }
+}
+
+struct DisplaySettingsView: View {
+    var body: some View {
+        Form { ServicesSection() }.formStyle(.grouped)
+    }
+}
+
+struct ServicesSection: View {
+    @AppStorage(showClaudeKey) private var showsClaude = true
+    @AppStorage(showGeminiKey) private var showsGemini = agyPath != nil
+    @AppStorage("menuBarContent") private var menuBarContent = MenuBarContent.both
+
+    var body: some View {
+        Section("표시할 서비스") {
+            // 하나는 켜져 있어야 메뉴 막대에 보일 것이 있다.
+            Toggle(isOn: $showsClaude.animation()) {
+                Text("Claude")
+                Text(isClaudeInstalled ? "Claude Code로 확인함" : "Claude Code 설치 필요함")
+            }
+            .disabled(showsClaude && !showsGemini)
+            Toggle(isOn: $showsGemini.animation()) {
+                Text("Gemini")
+                Text(agyPath != nil ? "Antigravity CLI로 확인함" : "Antigravity CLI 설치 필요함")
+            }
+            .disabled(showsGemini && !showsClaude)
+            if showsClaude && showsGemini {
+                Picker("메뉴 막대", selection: $menuBarContent) {
+                    ForEach(MenuBarContent.allCases, id: \.self) { Text($0.rawValue) }
+                }
+            }
+        }
+    }
+}
+
+struct StartWindowSection: View {
+    @AppStorage(keepWindowKey) private var keepsClaude = true
+    @AppStorage(keepGeminiWindowKey) private var keepsGemini = false
+
+    var body: some View {
+        Section("초기화되면 새 5시간 바로 시작") {
+            Toggle(isOn: $keepsClaude) {
+                Text("Claude")
+                Text("Haiku를 사용하여 메시지 전송, 약 600토큰 소모")
+            }
+            Toggle(isOn: $keepsGemini) {
+                Text("Gemini")
+                Text("Hydrogen을 사용하여 메시지 전송, 약 13,000토큰(주간 한도의 약 1%) 소모")
+            }
+        }
+    }
+}
+
+struct LaunchSection: View {
+    @State private var status = SMAppService.mainApp.status
+    @State private var error: String?
+
+    var body: some View {
+        Section("실행") {
+            Toggle("로그인 시 Usage Dock 자동 실행", isOn: Binding(
+                get: { status == .enabled || status == .requiresApproval }, set: setLaunchAtLogin))
+            if status == .requiresApproval {
+                LabeledContent("시스템 설정에서 허용 필요함") {
+                    Button("로그인 항목 열기") { SMAppService.openSystemSettingsLoginItems() }
+                }
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+        }
         .onAppear { status = SMAppService.mainApp.status }
         // 시스템 설정에서 바꾸고 돌아온 경우를 반영한다.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -495,6 +720,349 @@ struct GeneralSettingsView: View {
     }
 }
 
+// MARK: - 시작 가이드
+
+/// 가이드 위쪽에 크게 보여주는 메뉴 막대 표시. 움직이는 동안의 값으로 매번 다시 그려 막대, 숫자, 색이 함께 변한다.
+struct DemoMeter: View, Animatable {
+    let color: NSColor
+    var five: Double
+    var week: Double
+    var elapsed: Double
+
+    var animatableData: AnimatablePair<Double, AnimatablePair<Double, Double>> {
+        get { .init(five, .init(week, elapsed)) }
+        set { (five, week, elapsed) = (newValue.first, newValue.second.first, newValue.second.second) }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle().stroke(.white.opacity(0.3), lineWidth: 3.5)
+                Circle().trim(from: elapsed, to: 1).stroke(.white, lineWidth: 3.5).rotationEffect(.degrees(-90))
+                ClockHand().fill(.white).rotationEffect(.degrees(360 * elapsed))
+            }
+            .frame(width: 30, height: 30)
+            VStack(spacing: 7) { bar(five); bar(week) }.frame(width: 72)
+            VStack(alignment: .trailing, spacing: 1) { percent(five); percent(week) }.frame(width: 40, alignment: .trailing)
+        }
+    }
+
+    private func bar(_ value: Double) -> some View {
+        Capsule().fill(.white.opacity(0.25)).frame(height: 10)
+            .overlay(alignment: .leading) { Rectangle().fill(barColor(value)).frame(width: 72 * value) }
+            .clipShape(Capsule())
+    }
+
+    private func percent(_ value: Double) -> some View {
+        Text("\(Int((value * 100).rounded()))%").font(.system(size: 13, weight: .semibold)).monospacedDigit()
+            .foregroundStyle(.white).lineLimit(1).fixedSize()
+    }
+
+    /// 실제 앱과 같은 70%, 90% 기준. 툭 바뀌지 않게 기준 근처 4%에서 섞는다.
+    private func barColor(_ value: Double) -> Color {
+        func mix(_ from: NSColor, _ to: NSColor, at limit: Double) -> NSColor {
+            from.blended(withFraction: min(max((value - limit) / 0.04, 0), 1), of: to) ?? to
+        }
+        return Color(nsColor: value < 0.8 ? mix(color, warningYellow, at: 0.7) : mix(warningYellow, .systemRed, at: 0.9))
+    }
+}
+
+struct ClockHand: Shape {
+    func path(in rect: CGRect) -> Path {
+        let c = CGPoint(x: rect.midX, y: rect.midY), r = rect.width * 0.1, tip = rect.height * 0.33
+        var path = Path()
+        path.move(to: CGPoint(x: c.x - r, y: c.y))
+        path.addLine(to: CGPoint(x: c.x - r * 0.35, y: c.y - tip))
+        path.addLine(to: CGPoint(x: c.x + r * 0.35, y: c.y - tip))
+        path.addLine(to: CGPoint(x: c.x + r, y: c.y))
+        path.addArc(center: c, radius: r, startAngle: .degrees(0), endAngle: .degrees(180), clockwise: false)
+        path.closeSubpath()
+        return path
+    }
+}
+
+struct PressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 1), value: configuration.isPressed)
+    }
+}
+
+/// 가이드에서 쓰는 한 줄. 오른쪽에 체크나 버튼이 온다.
+struct GuideRow<Trailing: View>: View {
+    let title: String
+    let detail: String?
+    var dot: Color?
+    var highlight: Color?
+    @ViewBuilder let trailing: Trailing
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let dot { Circle().fill(dot).frame(width: 10, height: 10) }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 14, weight: .semibold))
+                if let detail { Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
+            }
+            Spacer(minLength: 8)
+            trailing
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 52)
+        .background(highlight.map { AnyShapeStyle($0.opacity(0.14)) } ?? AnyShapeStyle(.quaternary.opacity(0.5)), in: .rect(cornerRadius: 14))
+        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(highlight?.opacity(0.7) ?? .primary.opacity(0.08), lineWidth: 1) }
+        .contentShape(.rect(cornerRadius: 14))
+    }
+}
+
+/// 처음 설치했을 때 한 번 뜨는 창. 끝내야 갱신과 자동 시작이 돌기 시작한다.
+struct GuideView: View {
+    static let size = NSSize(width: 420, height: 560)
+    let done: () -> Void
+    @State private var step = 0
+    @State private var goesBack = false
+    @State private var demo = (five: 0.0, week: 0.0, elapsed: 0.0)
+    @StateObject private var accounts = Accounts()
+    @AppStorage(showClaudeKey) private var showsClaude = true
+    @AppStorage(showGeminiKey) private var showsGemini = agyPath != nil
+    @AppStorage(keepWindowKey) private var keepsClaude = true
+    @AppStorage(keepGeminiWindowKey) private var keepsGemini = false
+    @State private var launches = SMAppService.mainApp.status == .enabled
+    @Environment(\.accessibilityReduceMotion) private var reducesMotion
+
+    private let lastStep = 4
+    private var isCover: Bool { step == 0 || step == lastStep } // 그림이 주인공인 처음과 끝 화면
+    private let clay = Color(nsColor: claudeColor), blue = Color(nsColor: geminiColor)
+    private let spring = Animation.spring(response: 0.4, dampingFraction: 1)
+
+    private var isConnected: Bool {
+        (!showsClaude || accounts.claude?.loggedIn == true) && (!showsGemini || accounts.gemini?.loggedIn == true)
+    }
+    private var text: (title: String, body: String, button: String) {
+        switch step {
+        case 0: return ("AI 사용량을 메뉴 막대에", "5시간·주간 한도를 한눈에", "다음")
+        case 1: return ("표시할 서비스", "사용 중인 서비스 선택", "다음")
+        case 2: return isConnected ? ("계정 연결 완료", "바로 사용 가능", "다음") : ("계정 연결", "터미널과 브라우저에서 로그인", "나중에")
+        case 3: return ("자동 실행", "설정에서 언제든 변경 가능", "다음")
+        default: return ("준비 완료", "메뉴 막대에서 사용량 확인", "")
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            hero
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: step == lastStep ? .center : .leading, spacing: 0) {
+                    Text(text.title).font(.system(size: 26, weight: .bold)).tracking(-0.5)
+                    Text(text.body).font(.system(size: 14)).foregroundStyle(.secondary).padding(.top, 6)
+                    VStack(spacing: 8) { rows }.padding(.top, 20)
+                }
+                .frame(maxWidth: .infinity, alignment: step == lastStep ? .center : .leading)
+                .id(step)
+                .transition(slide)
+                Spacer(minLength: 0)
+                footer
+            }
+            .padding(24)
+        }
+        .frame(width: Self.size.width, height: Self.size.height)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .task {
+            try? await Task.sleep(for: .milliseconds(350))
+            withAnimation(reducesMotion ? nil : .spring(response: 0.9, dampingFraction: 1)) { demo = (0.62, 0.27, 0.45) }
+        }
+        .task(id: step) { await stepAppeared() }
+    }
+
+    // MARK: 위쪽 그림
+
+    /// 고른 서비스만 보여준다. 뷰를 넣고 빼지 않고 폭을 0까지 줄여 유리판이 이어진 채로 변한다.
+    private var hero: some View {
+        let both = showsClaude && showsGemini
+        return ZStack {
+            Color(red: 0.10, green: 0.085, blue: 0.09)
+            glow(clay, x: both ? -110 : 0, y: both ? -60 : 0, on: showsClaude)
+            glow(blue, x: both ? 130 : 0, y: both ? 70 : 0, on: showsGemini)
+            HStack(spacing: both ? 14 : 0) {
+                meter(claudeColor, on: showsClaude, five: demo.five, week: demo.week, elapsed: demo.elapsed)
+                meter(geminiColor, on: showsGemini, five: demo.five * 0.56, week: demo.week * 0.44, elapsed: demo.elapsed * 0.5)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(.black.opacity(0.42), in: .rect(cornerRadius: 18))
+            .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.22), lineWidth: 1) }
+            .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
+            .scaleEffect(both ? 1 : 1.45)
+        }
+        .frame(height: isCover ? 340 : 200)
+        .clipped()
+        .environment(\.colorScheme, .dark)
+        .animation(reducesMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.5, dampingFraction: 1), value: [showsClaude, showsGemini])
+        .accessibilityHidden(true)
+    }
+
+    private func meter(_ color: NSColor, on: Bool, five: Double, week: Double, elapsed: Double) -> some View {
+        DemoMeter(color: color, five: five, week: week, elapsed: elapsed)
+            .padding(2) // 시계 테두리가 잘리지 않을 만큼
+            .fixedSize()
+            .scaleEffect(on ? 1 : 0.7)
+            .opacity(on ? 1 : 0)
+            // 폭이 줄며 잘리는 모습이 보이지 않게, 빠질 때는 먼저 흐려지고 들어올 때는 자리가 난 뒤 나타난다.
+            .animation(on ? .easeOut(duration: 0.3).delay(0.15) : .easeOut(duration: 0.1), value: on)
+            .frame(width: on ? 166 : 0)
+            .clipped()
+    }
+
+    private func glow(_ color: Color, x: Double, y: Double, on: Bool) -> some View {
+        // blur 대신 그라데이션을 써서 가볍고 어디서나 똑같이 보인다.
+        RadialGradient(colors: [color.opacity(0.85), color.opacity(0.35), color.opacity(0)], center: .center, startRadius: 0, endRadius: 230)
+            .frame(width: 460, height: 460).offset(x: x, y: y).opacity(on ? 1 : 0)
+    }
+
+    // MARK: 단계별 내용
+
+    @ViewBuilder private var rows: some View {
+        switch step {
+        case 1:
+            choice("Claude", isClaudeInstalled ? "Claude Code" : "Claude Code 설치 필요", clay, $showsClaude).disabled(showsClaude && !showsGemini)
+            choice("Gemini", agyPath != nil ? "Antigravity CLI" : "Antigravity CLI 설치 필요", blue, $showsGemini).disabled(showsGemini && !showsClaude)
+        case 2:
+            if showsClaude { login("Claude", clay, isClaudeInstalled, accounts.claude, "claude-login", "https://code.claude.com/docs") }
+            if showsGemini { login("Gemini", blue, agyPath != nil, accounts.gemini, "agy-login", "https://antigravity.google/docs/cli") }
+        case 3:
+            if showsClaude { choice("Claude 5시간 자동 시작", "초기화 직후 메시지 전송 · 약 600토큰", clay, $keepsClaude) }
+            if showsGemini { choice("Gemini 5시간 자동 시작", "초기화 직후 메시지 전송 · 주간 한도 약 1%", blue, $keepsGemini) }
+            choice("로그인 시 실행", nil, .accentColor, Binding(get: { launches }, set: setLaunch))
+        case lastStep:
+            Button(action: done) { Text("시작하기").font(.system(size: 15, weight: .semibold)).frame(width: 180, height: 30) }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+                .focusEffectDisabled()
+        default:
+            EmptyView()
+        }
+    }
+
+    private func choice(_ title: String, _ detail: String?, _ color: Color, _ isOn: Binding<Bool>) -> some View {
+        Button { withAnimation(spring) { isOn.wrappedValue.toggle() } } label: {
+            GuideRow(title: title, detail: detail, highlight: isOn.wrappedValue ? color : nil) {
+                Image(systemName: isOn.wrappedValue ? "checkmark.circle.fill" : "circle").font(.system(size: 20))
+                    .foregroundStyle(isOn.wrappedValue ? AnyShapeStyle(color) : AnyShapeStyle(.tertiary))
+                    .contentTransition(.symbolEffect(.replace))
+            }
+        }
+        .buttonStyle(PressStyle())
+        .accessibilityAddTraits(isOn.wrappedValue ? [.isToggle, .isSelected] : .isToggle)
+    }
+
+    private func login(_ title: String, _ color: Color, _ installed: Bool, _ account: Account?, _ script: String, _ docs: String) -> some View {
+        let connected = account?.loggedIn == true
+        let detail = !installed ? "설치 필요" : connected ? account?.email : account == nil ? "확인 중" : "로그인 필요"
+        return GuideRow(title: title, detail: detail, dot: color, highlight: connected ? color : nil) {
+            if connected {
+                Label("연결됨", systemImage: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(color)
+            } else if !installed {
+                Link("설치 방법", destination: URL(string: docs)!)
+            } else {
+                Button("로그인") { openInTerminal(script) }.disabled(account == nil)
+            }
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                ForEach(0...lastStep, id: \.self) { i in
+                    Capsule().fill(i == step ? AnyShapeStyle(.primary) : AnyShapeStyle(.quaternary)).frame(width: i == step ? 20 : 6, height: 6)
+                }
+            }
+            .accessibilityElement()
+            .accessibilityLabel("\(lastStep + 1)단계 중 \(step + 1)단계")
+            Spacer()
+            if step > 0 {
+                Button("이전") { move(-1) }.controlSize(.large)
+            }
+            if step < lastStep {
+                Button { move(1) } label: { Text(text.button).fontWeight(.semibold).frame(minWidth: 64) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+                    .focusEffectDisabled()
+            }
+        }
+    }
+
+    // MARK: 동작
+
+    private var slide: AnyTransition {
+        if reducesMotion { return .opacity }
+        return .asymmetric(insertion: .move(edge: goesBack ? .leading : .trailing).combined(with: .opacity),
+                           removal: .move(edge: goesBack ? .trailing : .leading).combined(with: .opacity))
+    }
+
+    private func move(_ by: Int) {
+        goesBack = by < 0
+        withAnimation(spring) { step += by }
+    }
+
+    private func stepAppeared() async {
+        if step == 2 {
+            // 로그인을 마치면 저절로 체크되도록 이 단계에 있는 동안만 확인한다.
+            while !Task.isCancelled {
+                await accounts.check()
+                if isConnected { return }
+                try? await Task.sleep(for: .seconds(3))
+            }
+        } else if step == 3, !reducesMotion {
+            // 한도가 다 차고 초기화되어 새로 시작하는 모습을 한 번 보여준다.
+            withAnimation(.easeInOut(duration: 2)) { demo = (1, 0.3, 1) }
+            try? await Task.sleep(for: .seconds(2.6))
+            guard !Task.isCancelled else { return }
+            demo.elapsed = 0
+            withAnimation(spring) { demo.five = 0 }
+        } else if step > 0 {
+            withAnimation(spring) { demo = (0.62, 0.27, 0.45) }
+        }
+    }
+
+    private func setLaunch(_ on: Bool) {
+        if on { try? SMAppService.mainApp.register() } else { try? SMAppService.mainApp.unregister() }
+        let status = SMAppService.mainApp.status
+        launches = status == .enabled || status == .requiresApproval
+    }
+}
+
+@MainActor
+enum Guide {
+    private static var window: NSWindow?
+
+    static func show() {
+        if window == nil {
+            let content = NSHostingController(rootView: GuideView(done: finish))
+            content.safeAreaRegions = [] // 투명한 제목 막대 자리까지 내용으로 채운다.
+            let new = NSWindow(contentViewController: content)
+            new.styleMask = [.titled, .fullSizeContentView] // 닫기 버튼 없이 "시작하기"로 끝낸다.
+            new.title = "Usage Dock"
+            new.titleVisibility = .hidden
+            new.titlebarAppearsTransparent = true
+            new.isMovableByWindowBackground = true
+            new.isReleasedWhenClosed = false
+            window = new
+        }
+        NSApp.setActivationPolicy(.regular)
+        window?.center()
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private static func finish() {
+        UserDefaults.standard.set(true, forKey: guideDoneKey)
+        window?.close()
+        window = nil
+        NSApp.setActivationPolicy(.accessory)
+    }
+}
+
 struct InfoSettingsView: View {
     var body: some View {
         Form {
@@ -508,6 +1076,7 @@ struct InfoSettingsView: View {
                 }
                 .help("GitHub에서 열기")
             }
+            LabeledContent("시작 가이드") { Button("다시 보기") { Guide.show() } }
         }
         .formStyle(.grouped)
     }
@@ -516,60 +1085,80 @@ struct InfoSettingsView: View {
 struct Account: Decodable {
     let loggedIn: Bool
     let email: String?
-    let subscriptionType: String?
-    let loginExpiresAt: String?
+}
 
-    var expiry: Date? {
-        loginExpiresAt.flatMap { try? Date($0, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) }
+/// 두 서비스를 같은 항목으로 보여준다.
+struct AccountSection: View {
+    let name: String
+    let cli: String
+    let installed: Bool
+    let checking: Bool
+    let loggedIn: Bool?
+    let email: String?
+    let loginScript: String
+
+    var body: some View {
+        Section(name) {
+            LabeledContent("상태") {
+                if !installed {
+                    Label("설치 안 됨", systemImage: "xmark.circle.fill").foregroundStyle(.red)
+                } else if let loggedIn {
+                    Label(loggedIn ? "로그인됨" : "로그아웃됨", systemImage: loggedIn ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .foregroundStyle(loggedIn ? .green : .red)
+                } else if checking {
+                    Text("확인 중")
+                } else {
+                    Text("확인 못 함").foregroundStyle(.red)
+                }
+            }
+            if loggedIn == true {
+                LabeledContent("계정", value: email ?? "–")
+            }
+            LabeledContent(cli) {
+                Button(loggedIn == true ? "다시 로그인…" : "로그인…") { openInTerminal(loginScript) }.disabled(!installed)
+            }
+        }
+    }
+}
+
+/// 두 CLI의 로그인 상태. 계정 탭과 시작 가이드가 함께 쓴다.
+@MainActor
+final class Accounts: ObservableObject {
+    @Published var claude: Account?
+    @Published var gemini: Account?
+    @Published var checking = false
+
+    func check() async {
+        guard !checking else { return }
+        checking = true
+        async let claudeOutput = Task.detached { try? runClaude(["auth", "status"]) }.value
+        async let geminiOutput = Task.detached { agyPath.flatMap { try? run($0, ["login", "--status"]) } }.value
+        let (first, second) = await (claudeOutput, geminiOutput)
+        withAnimation {
+            claude = first.flatMap { try? JSONDecoder().decode(Account.self, from: Data($0.utf8)) }
+            gemini = second.map { let email = parseGeminiAccount($0); return Account(loggedIn: email != nil, email: email) }
+            checking = false
+        }
     }
 }
 
 struct AccountSettingsView: View {
-    @State private var account: Account?
-    @State private var checking = true
+    let gemini: GeminiModel
+    @StateObject private var accounts = Accounts()
 
     var body: some View {
         Form {
-            Section {
-                LabeledContent("상태") {
-                    if checking && account == nil {
-                        Text("확인 중")
-                    } else if let account {
-                        Label(account.loggedIn ? "로그인됨" : "로그아웃됨",
-                              systemImage: account.loggedIn ? "checkmark.circle.fill" : "xmark.circle.fill")
-                            .foregroundStyle(account.loggedIn ? .green : .red)
-                    } else {
-                        Text("확인 못 함").foregroundStyle(.red)
-                    }
-                }
-                if let account, account.loggedIn {
-                    if let email = account.email { LabeledContent("계정", value: email) }
-                    if let plan = account.subscriptionType { LabeledContent("요금제", value: plan.capitalized) }
-                    if let expiry = account.expiry { LabeledContent("로그인 만료", value: expiry.formatted(korean)) }
-                }
-                LabeledContent("Claude Code") {
-                    Button(account?.loggedIn == true ? "다시 로그인…" : "로그인…") { openInTerminal("claude-login") }
-                }
-            } footer: {
-                Text("터미널과 브라우저 열림").font(.caption).foregroundStyle(.secondary)
-            }
+            AccountSection(name: "Claude", cli: "Claude Code", installed: isClaudeInstalled, checking: accounts.checking,
+                           loggedIn: accounts.claude?.loggedIn, email: accounts.claude?.email, loginScript: "claude-login")
+            AccountSection(name: "Gemini", cli: "Antigravity CLI", installed: agyPath != nil, checking: accounts.checking,
+                           loggedIn: accounts.gemini?.loggedIn, email: accounts.gemini?.email, loginScript: "agy-login")
         }
         .formStyle(.grouped)
-        .task { await check() }
+        .task { await accounts.check() }
         // 브라우저에서 로그인하고 돌아온 경우를 반영한다.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await check() }
-        }
-    }
-
-    private func check() async {
-        checking = true
-        let latest = await Task.detached {
-            try? JSONDecoder().decode(Account.self, from: Data(runClaude(["auth", "status"]).utf8))
-        }.value
-        withAnimation {
-            account = latest
-            checking = false
+            Task { await accounts.check() }
+            if gemini.error != nil { Task { await gemini.refresh() } }
         }
     }
 }
@@ -577,19 +1166,45 @@ struct AccountSettingsView: View {
 @main
 enum Main {
     static func main() {
-        if CommandLine.arguments.contains("--self-check") { selfCheck() } else { UsageDockApp.main() }
+        if CommandLine.arguments.contains("--self-check") { return selfCheck() }
+        // 이미 쓰던 사람에게는 가이드를 띄우지 않는다.
+        let defaults = UserDefaults.standard
+        let saved = Bundle.main.bundleIdentifier.flatMap(defaults.persistentDomain(forName:)) ?? [:]
+        if !saved.isEmpty, saved[guideDoneKey] == nil, saved.keys.contains(where: { !$0.hasPrefix("NSStatusItem") }) {
+            defaults.set(true, forKey: guideDoneKey)
+        }
+        UsageDockApp.main()
     }
 }
 
 struct UsageDockApp: App {
     @StateObject private var model = Model()
+    @StateObject private var gemini = GeminiModel()
+    @AppStorage(showClaudeKey) private var showsClaude = true
+    @AppStorage(showGeminiKey) private var showsGemini = agyPath != nil
+    @AppStorage("menuBarContent") private var menuBarContent = MenuBarContent.both
 
     var body: some Scene {
-        MenuBarExtra { Panel(model: model) } label: {
-            Image(nsImage: barsImage(model.usage, now: model.now, warning: model.error != nil, description: model.title))
+        MenuBarExtra { Panel(model: model, gemini: gemini) } label: {
+            Image(nsImage: menuBarImage).task { if !setting(guideDoneKey, default: false) { Guide.show() } }
         }
             .menuBarExtraStyle(.window)
-        Settings { SettingsView() }
+        Settings { SettingsView(gemini: gemini) }
+    }
+
+    private var menuBarImage: NSImage {
+        func image(_ name: String, _ usage: Usage?, _ color: NSColor, _ warning: Bool) -> NSImage {
+            barsImage(usage, color: color, now: model.now, warning: warning, description: describe(name, usage, warning: warning))
+        }
+        let claude = image("Claude", model.usage, claudeColor, model.error != nil)
+        let other = image("Gemini", gemini.usage, geminiColor, gemini.error != nil)
+        if !showsGemini { return claude }
+        if !showsClaude { return other }
+        switch menuBarContent {
+        case .claude: return claude
+        case .gemini: return other
+        case .both: return joined([claude, other])
+        }
     }
 }
 
@@ -618,11 +1233,11 @@ func selfCheck() {
     precondition(parseUsageReport(unused) == Usage(fiveHour: Window(percent: 0, resetsAt: nil), sevenDay: nil))
     precondition(parseUsageReport(#"{"usage_report":{"rate_limits":null}}"#) == nil)
     precondition(parseUsageReport(event) == nil)
-    precondition(refreshInterval(claudeInUse: true) == .seconds(60))
-    precondition(refreshInterval(claudeInUse: false) == .seconds(1800))
-    precondition(hasClaudeInTerminal("??  /sbin/launchd\nttys000  /Users/me/.local/bin/claude --resume"))
-    precondition(hasClaudeInTerminal("ttys001 claude"))
-    precondition(!hasClaudeInTerminal("??  /Users/me/.local/bin/claude -p /usage\nttys000 vim claude\nttys000 -zsh"))
+    precondition(refreshInterval(inUse: true) == .seconds(60))
+    precondition(refreshInterval(inUse: false) == .seconds(1800))
+    precondition(isInTerminal("claude", psOutput: "??  /sbin/launchd\nttys000  /Users/me/.local/bin/claude --resume"))
+    precondition(isInTerminal("claude", psOutput: "ttys001 claude"))
+    precondition(!isInTerminal("claude", psOutput: "??  /Users/me/.local/bin/claude -p /usage\nttys000 vim claude\nttys000 -zsh"))
     let now = Date()
     func ended(_ reset: Date?, week: Int = 20) -> Usage {
         Usage(fiveHour: Window(percent: 0, resetsAt: reset), sevenDay: Window(percent: week, resetsAt: nil))
@@ -637,15 +1252,20 @@ func selfCheck() {
     precondition(fillReset(ended(nil), startedUntil: soon, now: now) == ended(soon))
     precondition(fillReset(ended(nil), startedUntil: past, now: now) == ended(nil))
     precondition(fillReset(ended(past), startedUntil: soon, now: now) == ended(past))
-    precondition(usageColor(70) == .controlAccentColor && usageColor(71) == warningYellow)
-    precondition(usageColor(90) == warningYellow && usageColor(91) == .systemRed)
+    precondition(usageColor(70, claudeColor) == claudeColor && usageColor(71, claudeColor) == warningYellow)
+    precondition(usageColor(90, geminiColor) == warningYellow && usageColor(91, geminiColor) == .systemRed)
     func elapsed(_ hoursLeft: Double) -> Double {
         elapsedFraction(Window(percent: 0, resetsAt: now.addingTimeInterval(hoursLeft * 3600)), now: now)
     }
     precondition(elapsed(5) == 0 && abs(elapsed(2.5) - 0.5) < 1e-9 && elapsed(-1) == 1)
     let throttled = #"{"usage_report":{"rate_limits":{"limits":null}}}"#
     precondition(isThrottled(throttled) && !isThrottled(report) && !isThrottled(auth))
-    let account = try? JSONDecoder().decode(Account.self, from: Data(#"{"loggedIn":true,"loginExpiresAt":"2027-01-23T19:42:55.643Z"}"#.utf8))
-    precondition(account?.loggedIn == true && account?.expiry != nil && account?.email == nil)
+    let account = try? JSONDecoder().decode(Account.self, from: Data(#"{"loggedIn":true}"#.utf8))
+    precondition(account?.loggedIn == true && account?.email == nil)
+    let agy = #"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":1,"reset_time":"2027-01-03T15:05:27Z"},{"id":"gemini-5h","remaining_fraction":0.59,"reset_time":"2026-12-27T14:00:00Z"}]},{"buckets":[{"id":"3p-5h","remaining_fraction":0.1}]}]}}}"#
+    precondition(parseGemini(agy) == Usage(fiveHour: five, sevenDay: Window(percent: 0, resetsAt: nil)))
+    precondition(parseGemini("Please sign in") == nil && parseGemini("{}") == nil)
+    precondition(parseGeminiAccount("Signed in as me@example.com (Google OAuth).\n") == "me@example.com")
+    precondition(parseGeminiAccount("Not signed in.") == nil)
     print("self-check OK")
 }
