@@ -14,7 +14,7 @@ func canvas(_ px: Int, _ draw: () -> Void) -> NSBitmapImageRep {
 
 let orange = NSColor(srgbRed: 0xD9 / 255, green: 0x77 / 255, blue: 0x57 / 255, alpha: 1)
 let ink = NSColor(srgbRed: 0xFA / 255, green: 0xF9 / 255, blue: 0xF5 / 255, alpha: 1)
-let elapsed = 0.68 // 바늘이 지나온 만큼 테두리를 채운다.
+let elapsed = 0.22 // 메뉴 막대 시계처럼 지난 시간은 연하게, 남은 시간은 진하게 그린다.
 
 /// 1024 기준 좌표로 그린다. 아이콘 몸통은 100...924.
 func drawIcon() {
@@ -28,11 +28,11 @@ func drawIcon() {
     ctx.restoreGState()
 
     let center = NSPoint(x: 512, y: 512)
-    for (portion, alpha) in [(1.0, 0.35), (elapsed, 1.0)] {
+    for (from, alpha) in [(0.0, 0.35), (elapsed, 1.0)] {
         let ring = NSBezierPath()
-        ring.appendArc(withCenter: center, radius: 250, startAngle: 90, endAngle: 90 - 360 * portion, clockwise: true)
+        ring.appendArc(withCenter: center, radius: 250, startAngle: 90 - 360 * from, endAngle: -270, clockwise: true)
         ring.lineWidth = 56
-        ring.lineCapStyle = portion == 1 ? .butt : .round
+        ring.lineCapStyle = from == 0 ? .butt : .round
         ink.withAlphaComponent(alpha).setStroke()
         ring.stroke()
     }
