@@ -1,0 +1,37 @@
+#!/bin/bash
+# 앱을 빌드하고 파서 자체 점검을 통과하면 응용 프로그램 폴더에 설치한 뒤 다시 켠다.
+set -euo pipefail
+cd "$(dirname "$0")"
+DEST="/Applications/Claude Usage.app"
+CLAUDE="/Applications/Claude.app"
+# Claude 로고는 저장소에 넣지 않고 설치된 Claude 앱에서 가져온다.
+[ -d "$CLAUDE" ] || { echo "Claude 데스크톱 앱이 필요함: $CLAUDE" >&2; exit 1; }
+[ -f ClaudeLogo.png ] || cp "$CLAUDE/Contents/Resources/TrayIconTemplate@3x.png" ClaudeLogo.png
+[ -f AppIcon.icns ] || swift make-icon.swift
+STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
+APP="$STAGE/Claude Usage.app"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp AppIcon.icns ClaudeLogo.png claude-code.command claude-login.command "$APP/Contents/Resources/"
+cat > "$APP/Contents/Info.plist" <<'P'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.claude-usage</string>
+<key>CFBundleName</key><string>Claude Usage</string>
+<key>CFBundleExecutable</key><string>ClaudeUsage</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>CFBundleDevelopmentRegion</key><string>ko</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSUIElement</key><true/>
+</dict></plist>
+P
+swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14.0" ClaudeUsage.swift -o "$APP/Contents/MacOS/ClaudeUsage"
+codesign --force --sign - "$APP"
+"$APP/Contents/MacOS/ClaudeUsage" --self-check
+pkill -x ClaudeUsage && sleep 1 || true
+rm -rf "$DEST"
+ditto "$APP" "$DEST"
+open "$DEST"
