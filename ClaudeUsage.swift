@@ -289,7 +289,7 @@ func barsImage(_ usage: Usage?, now: Date, warning: Bool, description: String) -
             let track = NSRect(x: 22, y: row.y, width: 36, height: 6)
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(roundedRect: track, xRadius: 3, yRadius: 3).addClip()
-            ink.withAlphaComponent(0.25).setFill()
+            ink.withAlphaComponent(warning ? 0.15 : 0.25).setFill()
             NSBezierPath(rect: track).fill()
             row.color.withAlphaComponent(warning ? 0.4 : 1).setFill() // 느낌표가 잘 보이게 흐린다.
             NSBezierPath(rect: NSRect(x: track.minX, y: track.minY, width: track.width * row.used, height: track.height)).fill()
@@ -302,10 +302,6 @@ func barsImage(_ usage: Usage?, now: Date, warning: Bool, description: String) -
         if warning {
             let mark = NSAttributedString(string: "⚠︎", attributes: [.font: NSFont.systemFont(ofSize: 17), .foregroundColor: ink])
             let size = mark.size()
-            // 막대와 겹쳐도 읽히도록 뒤를 비운다.
-            NSGraphicsContext.current?.compositingOperation = .clear
-            NSBezierPath(roundedRect: NSRect(x: 40 - size.width / 2 - 1, y: 0, width: size.width + 2, height: 18), xRadius: 3, yRadius: 3).fill()
-            NSGraphicsContext.current?.compositingOperation = .sourceOver
             mark.draw(at: NSPoint(x: 40 - size.width / 2, y: 9 - size.height / 2))
         }
         return true
