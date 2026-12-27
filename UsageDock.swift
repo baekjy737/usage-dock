@@ -722,9 +722,39 @@ struct LaunchSection: View {
 
 // MARK: - 시작 가이드
 
+func hex(_ value: Int) -> Color {
+    Color(.sRGB, red: Double(value >> 16) / 255, green: Double(value >> 8 & 255) / 255, blue: Double(value & 255) / 255)
+}
+
+/// 앱 아이콘(make-icon.swift)과 같은 배경. 고른 서비스에 따라 주황, 파랑, 둘을 잇는 색으로 겹쳐 바뀐다.
+struct IconBackground: View {
+    let claude: Bool
+    let gemini: Bool
+
+    var body: some View {
+        ZStack {
+            mesh([0xF39A70, 0xE58672, 0xA98BC4, 0xE27A5C, 0xB67E9E, 0x5C93EC, 0xA075B0, 0x4C86EA, 0x0A7BFF])
+            mesh([0xF8AE86, 0xF09A74, 0xE88A68, 0xEE9169, 0xE27A5C, 0xDA7050, 0xE07C58, 0xD56C4B, 0xC95F40]).opacity(gemini ? 0 : 1)
+            mesh([0x8FB8F8, 0x6FA5F5, 0x5C93EC, 0x6A9FF2, 0x4C8CF0, 0x2F83F7, 0x4C86EA, 0x2480FA, 0x0A7BFF]).opacity(claude ? 0 : 1)
+            LinearGradient(colors: [.white.opacity(0.16), .clear], startPoint: .top, endPoint: .center)
+        }
+    }
+
+    @ViewBuilder private func mesh(_ values: [Int]) -> some View {
+        let colors = values.map(hex)
+        if #available(macOS 15.0, *) {
+            MeshGradient(width: 3, height: 3,
+                         points: [[0, 0], [0.5, 0], [1, 0], [0, 0.5], [0.5, 0.5], [1, 0.5], [0, 1], [0.5, 1], [1, 1]], colors: colors)
+        } else {
+            LinearGradient(colors: [colors[0], colors[4], colors[8]], startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+    }
+}
+
 /// 가이드 위쪽에 크게 보여주는 메뉴 막대 표시. 움직이는 동안의 값으로 매번 다시 그려 막대, 숫자, 색이 함께 변한다.
 struct DemoMeter: View, Animatable {
     let color: NSColor
+    private let ink = hex(0x1B1838)
     var five: Double
     var week: Double
     var elapsed: Double
@@ -737,9 +767,9 @@ struct DemoMeter: View, Animatable {
     var body: some View {
         HStack(spacing: 10) {
             ZStack {
-                Circle().stroke(.white.opacity(0.3), lineWidth: 3.5)
-                Circle().trim(from: elapsed, to: 1).stroke(.white, lineWidth: 3.5).rotationEffect(.degrees(-90))
-                ClockHand().fill(.white).rotationEffect(.degrees(360 * elapsed))
+                Circle().stroke(ink.opacity(0.2), lineWidth: 3.5)
+                Circle().trim(from: elapsed, to: 1).stroke(ink, lineWidth: 3.5).rotationEffect(.degrees(-90))
+                ClockHand().fill(ink).rotationEffect(.degrees(360 * elapsed))
             }
             .frame(width: 30, height: 30)
             VStack(spacing: 7) { bar(five); bar(week) }.frame(width: 72)
@@ -748,14 +778,14 @@ struct DemoMeter: View, Animatable {
     }
 
     private func bar(_ value: Double) -> some View {
-        Capsule().fill(.white.opacity(0.25)).frame(height: 10)
+        Capsule().fill(ink.opacity(0.12)).frame(height: 10)
             .overlay(alignment: .leading) { Rectangle().fill(barColor(value)).frame(width: 72 * value) }
             .clipShape(Capsule())
     }
 
     private func percent(_ value: Double) -> some View {
         Text("\(Int((value * 100).rounded()))%").font(.system(size: 13, weight: .semibold)).monospacedDigit()
-            .foregroundStyle(.white).lineLimit(1).fixedSize()
+            .foregroundStyle(ink).lineLimit(1).fixedSize()
     }
 
     /// 실제 앱과 같은 70%, 90% 기준. 툭 바뀌지 않게 기준 근처 4%에서 섞는다.
@@ -879,23 +909,21 @@ struct GuideView: View {
     private var hero: some View {
         let both = showsClaude && showsGemini
         return ZStack {
-            Color(red: 0.10, green: 0.085, blue: 0.09)
-            glow(clay, x: both ? -110 : 0, y: both ? -60 : 0, on: showsClaude)
-            glow(blue, x: both ? 130 : 0, y: both ? 70 : 0, on: showsGemini)
+            IconBackground(claude: showsClaude, gemini: showsGemini)
             HStack(spacing: both ? 14 : 0) {
                 meter(claudeColor, on: showsClaude, five: demo.five, week: demo.week, elapsed: demo.elapsed)
                 meter(geminiColor, on: showsGemini, five: demo.five * 0.56, week: demo.week * 0.44, elapsed: demo.elapsed * 0.5)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
-            .background(.black.opacity(0.42), in: .rect(cornerRadius: 18))
-            .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.22), lineWidth: 1) }
-            .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
+            // 아이콘의 시계처럼 위에서 빛을 받아 떠 있는 흰 층.
+            .background(LinearGradient(colors: [.white, hex(0xE9EEFA)], startPoint: .top, endPoint: .bottom), in: .rect(cornerRadius: 18))
+            .shadow(color: hex(0x1B1838).opacity(0.28), radius: 14, y: 9)
             .scaleEffect(both ? 1 : 1.45)
         }
         .frame(height: isCover ? 340 : 200)
         .clipped()
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, .light)
         .animation(reducesMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.5, dampingFraction: 1), value: [showsClaude, showsGemini])
         .accessibilityHidden(true)
     }
@@ -910,12 +938,6 @@ struct GuideView: View {
             .animation(on ? .easeOut(duration: 0.3).delay(0.15) : .easeOut(duration: 0.1), value: on)
             .frame(width: on ? 166 : 0)
             .clipped()
-    }
-
-    private func glow(_ color: Color, x: Double, y: Double, on: Bool) -> some View {
-        // blur 대신 그라데이션을 써서 가볍고 어디서나 똑같이 보인다.
-        RadialGradient(colors: [color.opacity(0.85), color.opacity(0.35), color.opacity(0)], center: .center, startRadius: 0, endRadius: 230)
-            .frame(width: 460, height: 460).offset(x: x, y: y).opacity(on ? 1 : 0)
     }
 
     // MARK: 단계별 내용
